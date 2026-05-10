@@ -109,7 +109,7 @@ impl std::fmt::Display for PromptId {
 
 pub(crate) const MAX_RETRY_ATTEMPTS: u8 = 4;
 pub(crate) const BASE_RETRY_DELAY: Duration = Duration::from_secs(5);
-const MAX_THINKING_CHARS_PER_REQUEST: usize = 12_000;
+const MAX_THINKING_BYTES_PER_REQUEST: usize = 12_000;
 const MAX_CONSECUTIVE_THINKING_CHUNKS: usize = 48;
 const MAX_REPEATED_THINKING_CLAUSES: usize = 12;
 const MIN_REPETITION_CLAUSE_LENGTH: usize = 24;
@@ -949,7 +949,7 @@ enum CompletionError {
 
 #[derive(Default)]
 struct ThinkingLoopGuard {
-    thinking_char_count: usize,
+    thinking_text_bytes: usize,
     consecutive_thinking_chunks: usize,
     repeated_clause_hits: usize,
     clause_occurrences: HashMap<String, u16>,
@@ -963,18 +963,19 @@ impl ThinkingLoopGuard {
     }
 
     fn record_thinking_chunk(&mut self, text: &str) -> bool {
-        self.thinking_char_count += text.chars().count();
+        self.thinking_text_bytes += text.len();
         self.consecutive_thinking_chunks += 1;
 
         for clause in extract_repetition_clauses(text) {
-            let occurrence_count = self.clause_occurrences.entry(clause).or_insert(0);
-            if *occurrence_count > 0 {
+            let previous_count = self.clause_occurrences.get(&clause).copied().unwrap_or(0);
+            if previous_count > 0 {
                 self.repeated_clause_hits += 1;
             }
-            *occurrence_count = occurrence_count.saturating_add(1);
+            self.clause_occurrences
+                .insert(clause, previous_count.saturating_add(1));
         }
 
-        self.thinking_char_count >= MAX_THINKING_CHARS_PER_REQUEST
+        self.thinking_text_bytes >= MAX_THINKING_BYTES_PER_REQUEST
             || (self.consecutive_thinking_chunks >= MAX_CONSECUTIVE_THINKING_CHUNKS
                 && self.repeated_clause_hits >= MAX_REPEATED_THINKING_CLAUSES)
     }
@@ -982,7 +983,7 @@ impl ThinkingLoopGuard {
 
 fn extract_repetition_clauses(text: &str) -> Vec<String> {
     let clauses = text
-        .split(|character: char| matches!(character, '\n' | '.' | ',' | ';' | ':' | '!' | '?'))
+        .split(|ch: char| matches!(ch, '\n' | '.' | ',' | ';' | ':' | '!' | '?'))
         .filter_map(normalize_repetition_clause)
         .collect::<Vec<_>>();
 
@@ -994,14 +995,20 @@ fn extract_repetition_clauses(text: &str) -> Vec<String> {
 }
 
 fn normalize_repetition_clause(text: &str) -> Option<String> {
-    let mut normalized = String::with_capacity(text.len());
+    let mut normalized = String::new();
     let mut previous_was_whitespace = true;
 
-    for character in text.chars() {
-        if character.is_alphanumeric() {
-            normalized.push(character.to_ascii_lowercase());
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            if ch.is_ascii() {
+                normalized.push(ch.to_ascii_lowercase());
+            } else {
+                for lower_ch in ch.to_lowercase() {
+                    normalized.push(lower_ch);
+                }
+            }
             previous_was_whitespace = false;
-        } else if character.is_whitespace() && !previous_was_whitespace {
+        } else if ch.is_whitespace() && !previous_was_whitespace {
             normalized.push(' ');
             previous_was_whitespace = true;
         }
@@ -2428,10 +2435,10 @@ impl Thread {
         let model_id = model.map(|model| model.telemetry_id());
 
         log::warn!(
-            "Thinking loop guard triggered for provider={:?} model={:?} thinking_char_count={} consecutive_thinking_chunks={} repeated_clause_hits={}",
+            "Thinking loop guard triggered for provider={:?} model={:?} thinking_text_bytes={} consecutive_thinking_chunks={} repeated_clause_hits={}",
             model_provider,
             model_id,
-            guard.thinking_char_count,
+            guard.thinking_text_bytes,
             guard.consecutive_thinking_chunks,
             guard.repeated_clause_hits
         );
@@ -2443,7 +2450,7 @@ impl Thread {
             prompt_id = self.prompt_id.to_string(),
             model = model.map(|model| model.telemetry_id()),
             model_provider = model.map(|model| model.provider_id().to_string()),
-            thinking_char_count = guard.thinking_char_count,
+            thinking_text_bytes = guard.thinking_text_bytes,
             consecutive_thinking_chunks = guard.consecutive_thinking_chunks,
             repeated_clause_hits = guard.repeated_clause_hits
         );

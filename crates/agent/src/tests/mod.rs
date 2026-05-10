@@ -57,6 +57,11 @@ use util::path;
 mod test_tools;
 use test_tools::*;
 
+// Keep this below MAX_CONSECUTIVE_THINKING_CHUNKS (48) so normal progress does not trigger the guard.
+const SAFE_THINKING_CHUNK_COUNT: usize = 24;
+// Keep this above MAX_CONSECUTIVE_THINKING_CHUNKS (48) with extra margin so repetitive loops reliably trigger.
+const THINKING_CHUNKS_TO_TRIGGER_GUARD: usize = 60;
+
 pub(crate) fn init_test(cx: &mut TestAppContext) {
     cx.update(|cx| {
         let settings_store = SettingsStore::test(cx);
@@ -478,7 +483,8 @@ async fn test_repetitive_thinking_loop_is_stopped(cx: &mut TestAppContext) {
         .unwrap();
     cx.run_until_parked();
 
-    for _ in 0..60 {
+    // Must exceed MAX_CONSECUTIVE_THINKING_CHUNKS (48) to ensure the guard triggers.
+    for _ in 0..THINKING_CHUNKS_TO_TRIGGER_GUARD {
         fake_model.send_last_completion_stream_event(LanguageModelCompletionEvent::Thinking {
             text: "Let me verify the service is running and create the documentation file."
                 .to_string(),
@@ -527,7 +533,7 @@ async fn test_thinking_progress_after_tool_use_prevents_guard_trigger(cx: &mut T
         .unwrap();
     cx.run_until_parked();
 
-    for _ in 0..24 {
+    for _ in 0..SAFE_THINKING_CHUNK_COUNT {
         fake_model.send_last_completion_stream_event(LanguageModelCompletionEvent::Thinking {
             text: "Let me verify the service is running and create the documentation file."
                 .to_string(),
@@ -548,7 +554,7 @@ async fn test_thinking_progress_after_tool_use_prevents_guard_trigger(cx: &mut T
     fake_model.end_last_completion_stream();
     cx.run_until_parked();
 
-    for _ in 0..24 {
+    for _ in 0..SAFE_THINKING_CHUNK_COUNT {
         fake_model.send_last_completion_stream_event(LanguageModelCompletionEvent::Thinking {
             text: "Let me verify the service is running and create the documentation file."
                 .to_string(),
@@ -3976,7 +3982,7 @@ async fn test_repetitive_thinking_loop_does_not_retry(cx: &mut TestAppContext) {
         .unwrap();
     cx.run_until_parked();
 
-    for _ in 0..60 {
+    for _ in 0..THINKING_CHUNKS_TO_TRIGGER_GUARD {
         fake_model.send_last_completion_stream_event(LanguageModelCompletionEvent::Thinking {
             text: "Let me verify the service is running and create the documentation file."
                 .to_string(),

@@ -109,6 +109,10 @@ impl std::fmt::Display for PromptId {
 
 pub(crate) const MAX_RETRY_ATTEMPTS: u8 = 4;
 pub(crate) const BASE_RETRY_DELAY: Duration = Duration::from_secs(5);
+const MAX_THINKING_CHARS_PER_REQUEST: usize = 12_000;
+const MAX_CONSECUTIVE_THINKING_CHUNKS: usize = 48;
+const MAX_REPEATED_THINKING_CLAUSES: usize = 12;
+const MIN_REPETITION_CLAUSE_LENGTH: usize = 24;
 
 #[derive(Debug, Clone)]
 enum RetryStrategy {
@@ -935,8 +939,80 @@ enum CompletionError {
     MaxTokens,
     #[error("refusal")]
     Refusal,
+    #[error(
+        "The model got stuck in a repetitive thinking loop and was stopped. Try again or switch to a different model."
+    )]
+    DegenerateThinkingLoop,
     #[error(transparent)]
     Other(#[from] anyhow::Error),
+}
+
+#[derive(Default)]
+struct ThinkingLoopGuard {
+    thinking_char_count: usize,
+    consecutive_thinking_chunks: usize,
+    repeated_clause_hits: usize,
+    clause_occurrences: HashMap<String, u16>,
+}
+
+impl ThinkingLoopGuard {
+    fn record_progress(&mut self) {
+        self.consecutive_thinking_chunks = 0;
+        self.repeated_clause_hits = 0;
+        self.clause_occurrences.clear();
+    }
+
+    fn record_thinking_chunk(&mut self, text: &str) -> bool {
+        self.thinking_char_count += text.chars().count();
+        self.consecutive_thinking_chunks += 1;
+
+        for clause in extract_repetition_clauses(text) {
+            let occurrence_count = self.clause_occurrences.entry(clause).or_insert(0);
+            if *occurrence_count > 0 {
+                self.repeated_clause_hits += 1;
+            }
+            *occurrence_count = occurrence_count.saturating_add(1);
+        }
+
+        self.thinking_char_count >= MAX_THINKING_CHARS_PER_REQUEST
+            || (self.consecutive_thinking_chunks >= MAX_CONSECUTIVE_THINKING_CHUNKS
+                && self.repeated_clause_hits >= MAX_REPEATED_THINKING_CLAUSES)
+    }
+}
+
+fn extract_repetition_clauses(text: &str) -> Vec<String> {
+    let clauses = text
+        .split(|character: char| matches!(character, '\n' | '.' | ',' | ';' | ':' | '!' | '?'))
+        .filter_map(normalize_repetition_clause)
+        .collect::<Vec<_>>();
+
+    if clauses.is_empty() {
+        normalize_repetition_clause(text).into_iter().collect()
+    } else {
+        clauses
+    }
+}
+
+fn normalize_repetition_clause(text: &str) -> Option<String> {
+    let mut normalized = String::with_capacity(text.len());
+    let mut previous_was_whitespace = true;
+
+    for character in text.chars() {
+        if character.is_alphanumeric() {
+            normalized.push(character.to_ascii_lowercase());
+            previous_was_whitespace = false;
+        } else if character.is_whitespace() && !previous_was_whitespace {
+            normalized.push(' ');
+            previous_was_whitespace = true;
+        }
+    }
+
+    let normalized = normalized.trim();
+    if normalized.len() < MIN_REPETITION_CLAUSE_LENGTH {
+        return None;
+    }
+
+    Some(normalized.to_string())
 }
 
 pub struct Thread {
@@ -1948,6 +2024,10 @@ impl Thread {
                             Ok(CompletionError::MaxTokens) => {
                                 event_stream.send_stop(acp::StopReason::MaxTokens);
                             }
+                            Ok(CompletionError::DegenerateThinkingLoop) => {
+                                event_stream
+                                    .send_error(anyhow!(CompletionError::DegenerateThinkingLoop));
+                            }
                             Ok(CompletionError::Other(error)) | Err(error) => {
                                 event_stream.send_error(error);
                             }
@@ -2004,6 +2084,7 @@ impl Thread {
             let mut tool_results: FuturesUnordered<Task<LanguageModelToolResult>> =
                 FuturesUnordered::new();
             let mut early_tool_results: Vec<LanguageModelToolResult> = Vec::new();
+            let mut thinking_loop_guard = ThinkingLoopGuard::default();
             let mut cancelled = false;
             loop {
                 // Race between getting the first event, tool completion, and cancellation.
@@ -2021,6 +2102,7 @@ impl Thread {
                             .unwrap_or(false);
 
                         early_tool_results.push(tool_result);
+                        thinking_loop_guard.record_progress();
 
                         // Only break if the tool errored and we are still
                         // streaming the input of the tool. If the tool errored
@@ -2062,6 +2144,7 @@ impl Thread {
                                 match this.handle_completion_event(
                                     event,
                                     event_stream,
+                                    &mut thinking_loop_guard,
                                     cancellation_rx.clone(),
                                     cx,
                                 ) {
@@ -2114,9 +2197,11 @@ impl Thread {
             let end_turn = tool_results.is_empty() && early_tool_results.is_empty();
 
             for tool_result in early_tool_results {
+                thinking_loop_guard.record_progress();
                 Self::process_tool_result(this, event_stream, cx, tool_result)?;
             }
             while let Some(tool_result) = tool_results.next().await {
+                thinking_loop_guard.record_progress();
                 Self::process_tool_result(this, event_stream, cx, tool_result)?;
             }
 
@@ -2256,6 +2341,7 @@ impl Thread {
         &mut self,
         event: LanguageModelCompletionEvent,
         event_stream: &ThreadEventStream,
+        thinking_loop_guard: &mut ThinkingLoopGuard,
         cancellation_rx: watch::Receiver<bool>,
         cx: &mut Context<Self>,
     ) -> Result<Option<Task<LanguageModelToolResult>>> {
@@ -2267,8 +2353,15 @@ impl Thread {
                 self.flush_pending_message(cx);
                 self.pending_message = Some(AgentMessage::default());
             }
-            Text(new_text) => self.handle_text_event(new_text, event_stream),
+            Text(new_text) => {
+                thinking_loop_guard.record_progress();
+                self.handle_text_event(new_text, event_stream);
+            }
             Thinking { text, signature } => {
+                if thinking_loop_guard.record_thinking_chunk(&text) {
+                    self.log_thinking_loop_guard_trigger(thinking_loop_guard);
+                    return Err(CompletionError::DegenerateThinkingLoop.into());
+                }
                 self.handle_thinking_event(text, signature, event_stream)
             }
             RedactedThinking { data } => self.handle_redacted_thinking_event(data),
@@ -2285,6 +2378,7 @@ impl Thread {
                 }
             }
             ToolUse(tool_use) => {
+                thinking_loop_guard.record_progress();
                 return Ok(self.handle_tool_use_event(tool_use, event_stream, cancellation_rx, cx));
             }
             ToolUseJsonParseError {
@@ -2293,6 +2387,7 @@ impl Thread {
                 raw_input,
                 json_parse_error,
             } => {
+                thinking_loop_guard.record_progress();
                 return Ok(self.handle_tool_use_json_parse_error_event(
                     id,
                     tool_name,
@@ -2325,6 +2420,33 @@ impl Thread {
         }
 
         Ok(None)
+    }
+
+    fn log_thinking_loop_guard_trigger(&self, guard: &ThinkingLoopGuard) {
+        let model = self.model.as_ref();
+        let model_provider = model.map(|model| model.provider_id().to_string());
+        let model_id = model.map(|model| model.telemetry_id());
+
+        log::warn!(
+            "Thinking loop guard triggered for provider={:?} model={:?} thinking_char_count={} consecutive_thinking_chunks={} repeated_clause_hits={}",
+            model_provider,
+            model_id,
+            guard.thinking_char_count,
+            guard.consecutive_thinking_chunks,
+            guard.repeated_clause_hits
+        );
+
+        telemetry::event!(
+            "Agent Thinking Loop Guard Triggered",
+            thread_id = self.id.to_string(),
+            parent_thread_id = self.parent_thread_id().map(|id| id.to_string()),
+            prompt_id = self.prompt_id.to_string(),
+            model = model.map(|model| model.telemetry_id()),
+            model_provider = model.map(|model| model.provider_id().to_string()),
+            thinking_char_count = guard.thinking_char_count,
+            consecutive_thinking_chunks = guard.consecutive_thinking_chunks,
+            repeated_clause_hits = guard.repeated_clause_hits
+        );
     }
 
     fn handle_text_event(&mut self, new_text: String, event_stream: &ThreadEventStream) {

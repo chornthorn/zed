@@ -463,6 +463,120 @@ async fn test_thinking(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_repetitive_thinking_loop_is_stopped(cx: &mut TestAppContext) {
+    let ThreadTest { model, thread, .. } = setup(cx, TestModel::Fake).await;
+    let fake_model = model.as_fake();
+
+    let mut events = thread
+        .update(cx, |thread, cx| {
+            thread.send(
+                UserMessageId::new(),
+                ["Set up a service and create a short declarative document"],
+                cx,
+            )
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    for _ in 0..60 {
+        fake_model.send_last_completion_stream_event(LanguageModelCompletionEvent::Thinking {
+            text: "Let me verify the service is running and create the documentation file."
+                .to_string(),
+            signature: None,
+        });
+    }
+    fake_model.end_last_completion_stream();
+    cx.run_until_parked();
+
+    let mut saw_guard_error = false;
+    while let Some(event) = events.next().await {
+        match event {
+            Err(error) => {
+                let error_text = error.to_string();
+                assert!(
+                    error_text.contains("repetitive thinking loop"),
+                    "unexpected error: {error_text}"
+                );
+                saw_guard_error = true;
+                break;
+            }
+            Ok(ThreadEvent::Stop(_)) => break,
+            _ => {}
+        }
+    }
+
+    assert!(saw_guard_error, "expected repetitive thinking loop error");
+    thread.read_with(cx, |thread, _cx| {
+        assert!(
+            thread.is_turn_complete(),
+            "Thread should not be stuck; the turn should have completed",
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_thinking_progress_after_tool_use_prevents_guard_trigger(cx: &mut TestAppContext) {
+    let ThreadTest { model, thread, .. } = setup(cx, TestModel::Fake).await;
+    let fake_model = model.as_fake();
+    thread.update(cx, |thread, _cx| thread.add_tool(EchoTool));
+
+    let mut events = thread
+        .update(cx, |thread, cx| {
+            thread.send(UserMessageId::new(), ["Use the echo tool and then finish"], cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    for _ in 0..24 {
+        fake_model.send_last_completion_stream_event(LanguageModelCompletionEvent::Thinking {
+            text: "Let me verify the service is running and create the documentation file."
+                .to_string(),
+            signature: None,
+        });
+    }
+
+    fake_model.send_last_completion_stream_event(LanguageModelCompletionEvent::ToolUse(
+        LanguageModelToolUse {
+            id: "tool_1".into(),
+            name: EchoTool::NAME.into(),
+            raw_input: json!({"text": "tool_result"}).to_string(),
+            input: json!({"text": "tool_result"}),
+            is_input_complete: true,
+            thought_signature: None,
+        },
+    ));
+    fake_model.end_last_completion_stream();
+    cx.run_until_parked();
+
+    for _ in 0..24 {
+        fake_model.send_last_completion_stream_event(LanguageModelCompletionEvent::Thinking {
+            text: "Let me verify the service is running and create the documentation file."
+                .to_string(),
+            signature: None,
+        });
+    }
+    fake_model.send_last_completion_stream_text_chunk("Done");
+    fake_model.end_last_completion_stream();
+    cx.run_until_parked();
+
+    let mut stop_reason = None;
+    while let Some(event) = events.next().await {
+        match event {
+            Ok(ThreadEvent::Stop(reason)) => {
+                stop_reason = Some(reason);
+                break;
+            }
+            Err(error) => {
+                panic!("unexpected error: {error}");
+            }
+            _ => {}
+        }
+    }
+
+    assert_eq!(stop_reason, Some(acp::StopReason::EndTurn));
+}
+
+#[gpui::test]
 async fn test_system_prompt(cx: &mut TestAppContext) {
     let ThreadTest {
         model,
@@ -3848,6 +3962,48 @@ async fn test_send_retry_on_error(cx: &mut TestAppContext) {
             "}
         )
     });
+}
+
+#[gpui::test]
+async fn test_repetitive_thinking_loop_does_not_retry(cx: &mut TestAppContext) {
+    let ThreadTest { thread, model, .. } = setup(cx, TestModel::Fake).await;
+    let fake_model = model.as_fake();
+
+    let mut events = thread
+        .update(cx, |thread, cx| {
+            thread.send(UserMessageId::new(), ["Hello!"], cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    for _ in 0..60 {
+        fake_model.send_last_completion_stream_event(LanguageModelCompletionEvent::Thinking {
+            text: "Let me verify the service is running and create the documentation file."
+                .to_string(),
+            signature: None,
+        });
+    }
+    fake_model.end_last_completion_stream();
+    cx.run_until_parked();
+
+    let mut retry_events = Vec::new();
+    let mut saw_guard_error = false;
+    while let Some(event) = events.next().await {
+        match event {
+            Ok(ThreadEvent::Retry(retry_status)) => {
+                retry_events.push(retry_status);
+            }
+            Err(error) => {
+                saw_guard_error = error.to_string().contains("repetitive thinking loop");
+                break;
+            }
+            Ok(ThreadEvent::Stop(..)) => break,
+            _ => {}
+        }
+    }
+
+    assert!(saw_guard_error, "expected repetitive thinking loop error");
+    assert!(retry_events.is_empty(), "unexpected retry events: {retry_events:?}");
 }
 
 #[gpui::test]

@@ -67,6 +67,47 @@ const TOOL_CANCELED_MESSAGE: &str = "Tool canceled by user";
 pub const MAX_TOOL_NAME_LENGTH: usize = 64;
 pub const MAX_SUBAGENT_DEPTH: u8 = 1;
 
+/// Threshold for detecting repetitive thinking. If a model emits 5+ sentences
+/// that are ≥60% similar to previous sentences in the same stream, it's
+/// likely stuck in a cognitive loop.
+const THINKING_REPETITION_THRESHOLD: usize = 5;
+const THINKING_SENTENCE_SIMILARITY_THRESHOLD: f32 = 0.6;
+
+/// Split text into sentences by common delimiters. Returns complete sentences
+/// (normalized to lowercase, trimmed, min 10 chars) plus any trailing fragment
+/// that hasn't reached a delimiter yet.
+fn split_sentences(text: &str) -> (Vec<String>, String) {
+    let delimiters = ['.', ':', '!', '?', '\n'];
+    let mut sentences = Vec::new();
+    let mut current = String::new();
+
+    for ch in text.chars() {
+        if delimiters.contains(&ch) {
+            let trimmed = current.trim().to_lowercase();
+            if trimmed.len() > 10 {
+                sentences.push(trimmed);
+            }
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+    }
+
+    (sentences, current)
+}
+
+/// Compute Jaccard word similarity between two normalized sentences.
+fn sentence_similarity(a: &str, b: &str) -> f32 {
+    let a_words: HashSet<&str> = a.split_whitespace().collect();
+    let b_words: HashSet<&str> = b.split_whitespace().collect();
+    if a_words.is_empty() || b_words.is_empty() {
+        return 0.0;
+    }
+    let intersection = a_words.intersection(&b_words).count();
+    let union = a_words.union(&b_words).count();
+    intersection as f32 / union as f32
+}
+
 /// Returned when a turn is attempted but no language model has been selected.
 #[derive(Debug)]
 pub struct NoModelConfiguredError;
@@ -935,6 +976,8 @@ enum CompletionError {
     MaxTokens,
     #[error("refusal")]
     Refusal,
+    #[error("cognitive loop")]
+    CognitiveLoop,
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
@@ -987,6 +1030,12 @@ pub struct Thread {
     /// Weak references to running subagent threads for cancellation propagation
     running_subagents: Vec<WeakEntity<Thread>>,
     inherits_parent_model_settings: bool,
+    /// Tracks normalized sentences extracted from thinking text in the current
+    /// completion stream. Used to detect cognitive loops via repetition.
+    thinking_sentences: Vec<String>,
+    /// Incomplete sentence fragment from the last thinking chunk, waiting for
+    /// a sentence delimiter before being processed.
+    thinking_fragment: String,
 }
 
 impl Thread {
@@ -1113,6 +1162,8 @@ impl Thread {
             ui_scroll_position: None,
             running_subagents: Vec::new(),
             inherits_parent_model_settings: true,
+            thinking_sentences: Vec::new(),
+            thinking_fragment: String::new(),
         }
     }
 
@@ -1370,6 +1421,8 @@ impl Thread {
             }),
             running_subagents: Vec::new(),
             inherits_parent_model_settings: true,
+            thinking_sentences: Vec::new(),
+            thinking_fragment: String::new(),
         }
     }
 
@@ -1948,6 +2001,13 @@ impl Thread {
                             Ok(CompletionError::MaxTokens) => {
                                 event_stream.send_stop(acp::StopReason::MaxTokens);
                             }
+                            Ok(CompletionError::CognitiveLoop) => {
+                                event_stream.send_text(
+                                    "The model appears to be stuck in a reasoning loop, repeating the same thoughts \
+                                     without taking action. Try rephrasing your request or using a different model."
+                                );
+                                event_stream.send_stop(acp::StopReason::EndTurn);
+                            }
                             Ok(CompletionError::Other(error)) | Err(error) => {
                                 event_stream.send_error(error);
                             }
@@ -1970,6 +2030,12 @@ impl Thread {
         let mut attempt = 0;
         let mut intent = CompletionIntent::UserPrompt;
         loop {
+            // Reset thinking repetition tracker at the start of each completion request.
+            this.update(cx, |this, _cx| {
+                this.thinking_sentences.clear();
+                this.thinking_fragment.clear();
+            })?;
+
             // Re-read the model and refresh tools on each iteration so that
             // mid-turn changes (e.g. the user switches model, toggles tools,
             // or changes profile) take effect between tool-call rounds.
@@ -2269,6 +2335,27 @@ impl Thread {
             }
             Text(new_text) => self.handle_text_event(new_text, event_stream),
             Thinking { text, signature } => {
+                self.thinking_fragment.push_str(&text);
+                let (sentences, fragment) = split_sentences(&self.thinking_fragment);
+                self.thinking_fragment = fragment;
+
+                let mut repetition_count = 0;
+                for sentence in sentences {
+                    for existing in &self.thinking_sentences {
+                        if sentence_similarity(&sentence, existing)
+                            >= THINKING_SENTENCE_SIMILARITY_THRESHOLD
+                        {
+                            repetition_count += 1;
+                            break;
+                        }
+                    }
+                    self.thinking_sentences.push(sentence);
+                }
+
+                if repetition_count >= THINKING_REPETITION_THRESHOLD {
+                    return Err(CompletionError::CognitiveLoop.into());
+                }
+
                 self.handle_thinking_event(text, signature, event_stream)
             }
             RedactedThinking { data } => self.handle_redacted_thinking_event(data),
@@ -2285,6 +2372,8 @@ impl Thread {
                 }
             }
             ToolUse(tool_use) => {
+                self.thinking_sentences.clear();
+                self.thinking_fragment.clear();
                 return Ok(self.handle_tool_use_event(tool_use, event_stream, cancellation_rx, cx));
             }
             ToolUseJsonParseError {
@@ -2293,6 +2382,8 @@ impl Thread {
                 raw_input,
                 json_parse_error,
             } => {
+                self.thinking_sentences.clear();
+                self.thinking_fragment.clear();
                 return Ok(self.handle_tool_use_json_parse_error_event(
                     id,
                     tool_name,
